@@ -9,16 +9,31 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
+from pypdf import PdfWriter
 
 from agent_core import (
     AgentStore,
+    MAX_COMPARISON_CHARS,
+    MAX_EXTRACTED_TEXT_CHARS,
     build_chat_content,
+    chat_request_timeout,
     compare_text_documents,
     extract_uploaded_text,
     format_chat_export,
     parse_plan,
+    select_chat_model,
     search_web_tavily,
+    split_text_into_chunks,
+    trim_chat_history,
     uploaded_image_data_url,
+)
+from services.omni_service import (
+    ATTACHMENT_ANALYSIS_CHUNK_CHARS,
+    MAX_ATTACHMENT_ANALYSIS_CHARS,
+    analyze_large_attachment_context,
+    call_omni,
+    omni_retry_after_seconds,
+    OmniServiceError,
 )
 
 
@@ -83,9 +98,61 @@ class UploadedTextTests(unittest.TestCase):
             "Projeto Python",
         )
 
+    def test_explains_when_a_pdf_has_no_selectable_text(self):
+        content = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=595, height=842)
+        writer.write(content)
+
+        with self.assertRaisesRegex(ValueError, "OCR|digitalizado"):
+            extract_uploaded_text(self.upload("curriculo.pdf", content.getvalue()))
+
     def test_rejects_binary_files_with_a_helpful_message(self):
         with self.assertRaisesRegex(ValueError, "binário"):
             extract_uploaded_text(self.upload("programa.exe", b"\x00\x01\x02"))
+
+    def test_splits_long_text_without_losing_content(self):
+        text = ("linha\n" * (ATTACHMENT_ANALYSIS_CHUNK_CHARS // 6)) + "fim"
+
+        chunks = split_text_into_chunks(text, ATTACHMENT_ANALYSIS_CHUNK_CHARS)
+
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(chunks), text)
+        self.assertTrue(all(len(chunk) <= ATTACHMENT_ANALYSIS_CHUNK_CHARS for chunk in chunks))
+
+    @patch("services.omni_service.call_omni", return_value="Síntese do trecho.")
+    def test_large_attachment_is_summarized_in_multiple_requests(self, call):
+        content = "x" * (ATTACHMENT_ANALYSIS_CHUNK_CHARS + 1)
+
+        summary = analyze_large_attachment_context(
+            "Analise o código",
+            content,
+            model_name="local-model",
+        )
+
+        self.assertEqual(call.call_count, 2)
+        self.assertIn("Trecho 1 de 2", summary)
+        self.assertIn("Trecho 2 de 2", summary)
+        self.assertEqual(call.call_args.kwargs["model_name"], "local-model")
+
+    @patch(
+        "services.omni_service.call_omni",
+        return_value="⚠️ Não foi possível conectar à API oficial do Gemini.",
+    )
+    def test_large_attachment_analysis_surfaces_provider_errors(self, call):
+        content = "x" * (ATTACHMENT_ANALYSIS_CHUNK_CHARS + 1)
+
+        with self.assertRaisesRegex(OmniServiceError, "Não foi possível conectar"):
+            analyze_large_attachment_context("Analise", content)
+
+    @patch("services.omni_service.call_omni")
+    def test_large_attachment_analysis_rejects_content_over_total_limit(self, call):
+        content = "x" * (MAX_ATTACHMENT_ANALYSIS_CHARS + 1)
+
+        with self.assertRaisesRegex(ValueError, "300,000 caracteres"):
+            analyze_large_attachment_context("Analise", content)
+
+        call.assert_not_called()
 
     def test_builds_multimodal_message_with_uploaded_png(self):
         image_bytes = b"\x89PNG\r\n\x1a\nimage"
@@ -101,6 +168,224 @@ class UploadedTextTests(unittest.TestCase):
                 {"type": "image_url", "image_url": {"url": data_url}},
             ],
         )
+
+    def test_chat_request_timeout_is_longer_when_messages_include_an_image(self):
+        image_message = {
+            "role": "user",
+            "content": build_chat_content(
+                "Descreva esta tela.",
+                ["data:image/png;base64,cG5n"],
+            ),
+        }
+
+        self.assertEqual(chat_request_timeout([{"role": "user", "content": "Oi"}]), (5, 45))
+        self.assertEqual(chat_request_timeout([image_message]), (5, 60))
+
+    @patch("services.omni_service.get_api_key", return_value="test-key")
+    @patch(
+        "services.omni_service._HTTP_SESSION.post",
+        side_effect=requests.exceptions.ReadTimeout,
+    )
+    def test_chat_timeout_message_reports_the_configured_duration(self, post, api_key):
+        response = call_omni([{"role": "user", "content": "Oi"}])
+
+        self.assertIn("45 segundos", response)
+        self.assertEqual(post.call_args.kwargs["timeout"], (5, 45))
+
+    @patch("services.omni_service.get_api_key", return_value="test-key")
+    @patch("services.omni_service._HTTP_SESSION.post")
+    def test_gemini_success_translates_system_and_conversation_roles(
+        self,
+        post,
+        api_key,
+    ):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "candidates": [{
+                "content": {"parts": [{"text": "Olá!"}]},
+            }],
+        }
+        post.return_value = response
+
+        result = call_omni(
+            [
+                {"role": "system", "content": "Responda em português."},
+                {"role": "user", "content": "Oi"},
+                {"role": "assistant", "content": "Bom dia."},
+                {"role": "user", "content": "Como vai?"},
+            ],
+            model_name="auto",
+            temperature=0.25,
+            max_tokens=123,
+        )
+
+        self.assertEqual(result, "Olá!")
+        url = post.call_args.args[0]
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(
+            url,
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-3.5-flash-lite:generateContent",
+        )
+        self.assertEqual(
+            payload["systemInstruction"],
+            {"parts": [{"text": "Responda em português."}]},
+        )
+        self.assertEqual(
+            [message["role"] for message in payload["contents"]],
+            ["user", "model", "user"],
+        )
+        self.assertEqual(
+            payload["generationConfig"],
+            {"temperature": 0.25, "maxOutputTokens": 123},
+        )
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["x-goog-api-key"],
+            "test-key",
+        )
+
+    @patch("services.omni_service.get_api_key", return_value="test-key")
+    @patch("services.omni_service._HTTP_SESSION.post")
+    def test_custom_model_name_does_not_duplicate_models_path(self, post, api_key):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "OK"}]}}],
+        }
+        post.return_value = response
+
+        call_omni(
+            [{"role": "user", "content": "Oi"}],
+            model_name="models/gemini-3.5-flash-lite",
+        )
+
+        self.assertEqual(
+            post.call_args.args[0],
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-3.5-flash-lite:generateContent",
+        )
+
+    @patch("services.omni_service.get_api_key", return_value="test-key")
+    @patch("services.omni_service._HTTP_SESSION.post")
+    def test_gemini_request_encodes_data_url_as_inline_data(self, post, api_key):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "Imagem descrita."}]}}],
+        }
+        post.return_value = response
+        image_data_url = "data:image/png;base64,aGVsbG8="
+
+        result = call_omni(
+            [{
+                "role": "user",
+                "content": build_chat_content("Descreva.", [image_data_url]),
+            }],
+        )
+
+        self.assertEqual(result, "Imagem descrita.")
+        parts = post.call_args.kwargs["json"]["contents"][0]["parts"]
+        self.assertEqual(parts[0], {"text": "Descreva."})
+        self.assertEqual(
+            parts[1],
+            {"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}},
+        )
+
+    @patch("services.omni_service.get_api_key", return_value=None)
+    @patch("services.omni_service._HTTP_SESSION.post")
+    def test_gemini_missing_api_key_is_explained_without_a_request(
+        self,
+        post,
+        api_key,
+    ):
+        result = call_omni([{"role": "user", "content": "Oi"}])
+
+        self.assertIn("GEMINI_API_KEY", result)
+        post.assert_not_called()
+
+    @patch("services.omni_service.get_api_key", return_value="test-key")
+    @patch("services.omni_service._HTTP_SESSION.post")
+    def test_gemini_rate_limit_returns_a_friendly_message(self, post, api_key):
+        error_response = Mock()
+        error_response.status_code = 429
+        error_response.raise_for_status.side_effect = requests.HTTPError(
+            response=error_response,
+        )
+        post.return_value = error_response
+
+        result = call_omni([{"role": "user", "content": "Oi"}])
+
+        self.assertIn("limite", result)
+        self.assertIn("tente novamente", result)
+        self.assertEqual(post.call_count, 1)
+
+    @patch("services.omni_service.get_api_key", return_value="test-key")
+    @patch("services.omni_service._HTTP_SESSION.post")
+    def test_gemini_404_explains_that_the_model_may_be_unavailable(
+        self,
+        post,
+        api_key,
+    ):
+        error_response = Mock()
+        error_response.status_code = 404
+        error_response.raise_for_status.side_effect = requests.HTTPError(
+            response=error_response,
+        )
+        post.return_value = error_response
+
+        result = call_omni([{"role": "user", "content": "Oi"}])
+
+        self.assertIn("modelo Gemini", result)
+        self.assertIn("gemini-3.5-flash-lite", result)
+
+    def test_chat_history_is_bounded_and_keeps_the_latest_message(self):
+        messages = [
+            {"role": "user", "content": "x" * 12_001},
+            {"role": "assistant", "content": "resposta antiga"},
+            {"role": "user", "content": "pergunta recente"},
+            {"role": "assistant", "content": "resposta recente"},
+            {"role": "user", "content": "pergunta atual"},
+        ]
+
+        trimmed = trim_chat_history(messages)
+
+        self.assertEqual(
+            trimmed,
+            messages[-3:],
+        )
+        self.assertEqual(messages[-1]["content"], "pergunta atual")
+        self.assertEqual(len(trimmed), 3)
+
+    def test_chat_history_caps_message_count(self):
+        messages = [
+            {"role": "user", "content": f"mensagem {index}"}
+            for index in range(20)
+        ]
+
+        trimmed = trim_chat_history(messages)
+
+        self.assertEqual(len(trimmed), 12)
+        self.assertEqual(trimmed[-1]["content"], "mensagem 19")
+
+    def test_selects_vision_model_only_for_messages_with_images(self):
+        self.assertEqual(select_chat_model("auto", " vision-model ", True), "vision-model")
+        self.assertEqual(select_chat_model("auto", "vision-model", False), "auto")
+        self.assertEqual(select_chat_model("gemini-2.5-pro", "", True), "gemini-2.5-pro")
+
+    def test_reads_bounded_retry_delay_from_overloaded_provider_response(self):
+        response = SimpleNamespace(
+            status_code=503,
+            json=lambda: {"error": {"retry_after": 24}},
+            headers={},
+        )
+        self.assertEqual(omni_retry_after_seconds(response), 24)
+
+        response.status_code = 429
+        self.assertIsNone(omni_retry_after_seconds(response))
+        response.status_code = 503
+        response.json = lambda: {"error": {"retry_after": 120}}
+        self.assertIsNone(omni_retry_after_seconds(response))
 
     def test_rejects_invalid_image_extension_and_contents(self):
         with self.assertRaisesRegex(ValueError, "PNG, JPG, GIF ou WebP"):
@@ -257,7 +542,7 @@ class AgentStoreTests(unittest.TestCase):
             ],
         )
         self.assertIn("## Você\n\nOlá", markdown)
-        self.assertIn("## AliceMind\n\nBom dia", markdown)
+        self.assertIn("## AlisMind\n\nBom dia", markdown)
         self.assertIn("Você:\n\nOlá", format_chat_export("Projeto", [
             {"role": "user", "content": "Olá"}
         ], "txt"))
@@ -278,6 +563,21 @@ class AgentStoreTests(unittest.TestCase):
             self.store.add_memory("x" * 4001)
         with self.assertRaises(ValueError):
             self.store.add_document("empty.txt", "  ")
+
+    def test_document_text_limit_uses_characters_not_upload_bytes(self):
+        content = "x" * MAX_EXTRACTED_TEXT_CHARS
+        self.store.add_document("large.txt", content)
+
+        with self.assertRaisesRegex(
+            ValueError, f"{MAX_EXTRACTED_TEXT_CHARS:,} caracteres"
+        ):
+            self.store.add_document("too-large.txt", content + "x")
+
+    def test_document_comparison_limit_is_explicit(self):
+        with self.assertRaisesRegex(
+            ValueError, f"{MAX_COMPARISON_CHARS:,} caracteres"
+        ):
+            compare_text_documents("x" * (MAX_COMPARISON_CHARS + 1), "")
 
     def test_parse_plan_accepts_json_and_rejects_other_shapes(self):
         self.assertEqual(

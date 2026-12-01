@@ -3,6 +3,7 @@
 .env
 .env.*
 !.env.example
+codigo_alismind.txt
 .streamlit/secrets.toml
 secrets.toml
 *.sqlite

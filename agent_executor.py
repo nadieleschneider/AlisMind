@@ -260,6 +260,8 @@ def run_project_check(project_root, check_name, timeout=180):
             raise ValueError("A pasta tests não existe na pasta de projeto autorizada.")
         environment = os.environ.copy()
         for name in (
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
             "OMNI_API_KEY",
             "TAVILY_API_KEY",
             "OMNI_SEARCH_API_KEY",
@@ -284,10 +286,12 @@ def run_project_check(project_root, check_name, timeout=180):
 
     if not (root / "omni.spec").is_file():
         raise ValueError(
-            "O build do AliceMind exige omni.spec na pasta de projeto autorizada."
+            "O build do AlisMind exige omni.spec na pasta de projeto autorizada."
         )
     environment = os.environ.copy()
     for name in (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
         "OMNI_API_KEY",
         "TAVILY_API_KEY",
         "OMNI_SEARCH_API_KEY",
@@ -304,7 +308,7 @@ def run_project_check(project_root, check_name, timeout=180):
             "--distpath",
             "dist",
             "--workpath",
-            "build\\alicemind",
+            "build\\alismind",
             "omni.spec",
         ],
         cwd=root,

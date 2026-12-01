@@ -15,6 +15,11 @@ datas = streamlit_datas + [
 ]
 binaries = streamlit_binaries
 hiddenimports = streamlit_hiddenimports + [
+    "alice_widget",
+    "core.autonomy",
+    "data.database",
+    "services.omni_service",
+    "PIL.ImageGrab",
     "resume_pdf",
     "streamlit.web.cli",
     "streamlit.runtime.scriptrunner.magic_funcs",

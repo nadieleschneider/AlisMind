@@ -1,38 +1,42 @@
 [theme]
 base = "light"
-primaryColor = "#6957D9"
-backgroundColor = "#F7F8FC"
+primaryColor = "#287FB5"
+backgroundColor = "#F4F7FA"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#20243A"
+textColor = "#263746"
 font = "sans-serif"
-baseRadius = "large"
+headingFont = "sans-serif"
+baseFontSize = 15
+headingFontSizes = ["2rem", "1.65rem", "1.35rem", "1.1rem", "1rem", "0.9rem"]
+headingFontWeights = [700, 650, 600, 600, 550, 500]
+baseRadius = "medium"
 buttonRadius = "medium"
 showWidgetBorder = true
 showSidebarBorder = true
 linkUnderline = false
 
 [theme.light]
-primaryColor = "#6957D9"
-backgroundColor = "#F7F8FC"
+primaryColor = "#287FB5"
+backgroundColor = "#F4F7FA"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#20243A"
-borderColor = "#E4E6F0"
+textColor = "#263746"
+borderColor = "#D8E1E8"
 
 [theme.dark]
-primaryColor = "#A99AFF"
-backgroundColor = "#11131C"
-secondaryBackgroundColor = "#1A1D29"
-textColor = "#EEF0FA"
-borderColor = "#303447"
+primaryColor = "#73B7E8"
+backgroundColor = "#141A20"
+secondaryBackgroundColor = "#1C252D"
+textColor = "#EAF0F4"
+borderColor = "#34424C"
 
 [theme.light.sidebar]
-backgroundColor = "#F0EFF8"
+backgroundColor = "#EDF3F7"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#20243A"
-borderColor = "#E4E2F0"
+textColor = "#263746"
+borderColor = "#D8E1E8"
 
 [theme.dark.sidebar]
-backgroundColor = "#171925"
-secondaryBackgroundColor = "#1E2230"
-textColor = "#EEF0FA"
-borderColor = "#303447"
+backgroundColor = "#182129"
+secondaryBackgroundColor = "#1C252D"
+textColor = "#EAF0F4"
+borderColor = "#34424C"

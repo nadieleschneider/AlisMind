@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
-from omni_launcher import make_control_server, run_streamlit_server
+from omni_launcher import main, make_control_server, run_streamlit_server
 
 
 class LauncherControlTests(unittest.TestCase):
@@ -98,6 +98,16 @@ class LauncherControlTests(unittest.TestCase):
                 os.environ["STREAMLIT_GLOBAL_DEVELOPMENT_MODE"] = (
                     original_environment
                 )
+
+    def test_widget_argument_starts_the_floating_widget(self):
+        original_argv = sys.argv[:]
+        try:
+            sys.argv = ["AliceMind.exe", "--widget"]
+            with patch("omni_launcher.run_widget") as run_widget:
+                main()
+            run_widget.assert_called_once()
+        finally:
+            sys.argv = original_argv
 
 
 if __name__ == "__main__":

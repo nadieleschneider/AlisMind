@@ -1,5 +1,5 @@
-import importlib.util
 import hmac
+import importlib.util
 import os
 import secrets
 import socket
@@ -17,7 +17,7 @@ from urllib.request import urlopen
 
 
 APP_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-APP_DATA = Path(os.getenv("LOCALAPPDATA", Path.home())) / "Omni"
+APP_DATA = Path(os.getenv("LOCALAPPDATA", Path.home())) / "AlisMind"
 APP_DATA.mkdir(parents=True, exist_ok=True)
 
 
@@ -31,7 +31,7 @@ def run_streamlit_server(port):
     app_path = APP_ROOT / "app.py"
     if not app_path.is_file():
         raise FileNotFoundError(
-            f"Arquivo do AliceMind não encontrado: {app_path}"
+            f"Arquivo do AlisMind não encontrado: {app_path}"
         )
 
     os.environ["STREAMLIT_GLOBAL_DEVELOPMENT_MODE"] = "false"
@@ -48,6 +48,12 @@ def run_streamlit_server(port):
         "--browser.gatherUsageStats=false",
     ]
     cli.main()
+
+
+def run_widget():
+    from alice_widget import main as run_alis_widget
+
+    run_alis_widget()
 
 
 def make_control_server(token, on_shutdown):
@@ -74,10 +80,10 @@ def make_control_server(token, on_shutdown):
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
-class OmniLauncher:
+class AlisLauncher:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("AliceMind")
+        self.root.title("AlisMind")
         self.root.geometry("390x255")
         self.root.minsize(360, 240)
         self.root.protocol("WM_DELETE_WINDOW", self.shutdown)
@@ -87,7 +93,7 @@ class OmniLauncher:
         self.token = secrets.token_urlsafe(32)
         self.server_process = None
         self.shutting_down = False
-        self.log_file = (APP_DATA / "omni-server.log").open(
+        self.log_file = (APP_DATA / "alismind-server.log").open(
             "a", encoding="utf-8"
         )
         self.control_server = make_control_server(
@@ -109,7 +115,7 @@ class OmniLauncher:
 
         container = ttk.Frame(self.root, padding=22)
         container.pack(fill="both", expand=True)
-        ttk.Label(container, text="AliceMind", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(container, text="AlisMind", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             container,
             text="Seu assistente pessoal está iniciando.",
@@ -128,14 +134,14 @@ class OmniLauncher:
         button_row.pack(fill="x", side="bottom")
         self.open_button = ttk.Button(
             button_row,
-            text="Abrir AliceMind",
+            text="Abrir AlisMind",
             command=self.open_browser,
             state="disabled",
         )
         self.open_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(
             button_row,
-            text="Encerrar AliceMind",
+            text="Encerrar AlisMind",
             command=self.shutdown,
         ).pack(side="left", fill="x", expand=True, padx=(6, 0))
 
@@ -189,8 +195,8 @@ class OmniLauncher:
                 self.root.after(
                     0,
                     lambda: self.status.set(
-                        "Não foi possível iniciar o AliceMind. "
-                        f"Consulte o log em {APP_DATA / 'omni-server.log'}."
+                        "Não foi possível iniciar o AlisMind. "
+                        f"Consulte o log em {APP_DATA / 'alismind-server.log'}."
                     ),
                 )
                 return
@@ -206,15 +212,15 @@ class OmniLauncher:
             self.root.after(
                 0,
                 lambda: self.status.set(
-                    "O AliceMind demorou demais para iniciar. "
-                    f"Consulte o log em {APP_DATA / 'omni-server.log'}."
+                    "O AlisMind demorou demais para iniciar. "
+                    f"Consulte o log em {APP_DATA / 'alismind-server.log'}."
                 ),
             )
 
     def server_ready(self):
         if self.shutting_down:
             return
-        self.status.set("AliceMind pronto. A página será aberta no navegador.")
+        self.status.set("AlisMind pronto. A página será aberta no navegador.")
         self.open_button.configure(state="normal")
         self.open_browser()
         self.root.after(900, self.root.iconify)
@@ -259,6 +265,8 @@ def main():
                 "pypdf",
                 "reportlab",
                 "resume_pdf",
+                "alice_widget",
+                "PIL.ImageGrab",
             )
             if importlib.util.find_spec(name) is None
         ]
@@ -270,7 +278,10 @@ def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--omni-server":
         run_streamlit_server(int(sys.argv[2]))
         return
-    OmniLauncher()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--widget":
+        run_widget()
+        return
+    AlisLauncher()
 
 
 if __name__ == "__main__":

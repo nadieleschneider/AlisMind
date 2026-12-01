@@ -9,11 +9,18 @@ import zipfile
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from xml.etree import ElementTree
 from urllib.parse import urlparse
+from xml.etree import ElementTree
 
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_EXTRACTED_TEXT_CHARS = 10 * 1024 * 1024
+MAX_COMPARISON_CHARS = 500_000
+CHAT_CONNECT_TIMEOUT_SECONDS = 5
+CHAT_RESPONSE_TIMEOUT_SECONDS = 45
+CHAT_IMAGE_RESPONSE_TIMEOUT_SECONDS = 60
+MAX_CHAT_HISTORY_MESSAGES = 12
+MAX_CHAT_HISTORY_CHARS = 12_000
 SUPPORTED_IMAGE_TYPES = {
     ".gif": ("image/gif", (b"GIF87a", b"GIF89a")),
     ".jpeg": ("image/jpeg", (b"\xff\xd8\xff",)),
@@ -53,6 +60,80 @@ def build_chat_content(text, image_data_urls=()):
     ]
 
 
+def split_text_into_chunks(text, max_chars):
+    if max_chars < 1:
+        raise ValueError("O tamanho máximo dos trechos precisa ser positivo.")
+
+    chunks = []
+    while len(text) > max_chars:
+        split_at = text.rfind("\n", 0, max_chars + 1)
+        if split_at < max_chars // 2:
+            split_at = max_chars
+        else:
+            split_at += 1
+        chunks.append(text[:split_at])
+        text = text[split_at:]
+    if text:
+        chunks.append(text)
+    return chunks
+
+
+def select_chat_model(model_name, vision_model, has_images):
+    if has_images and isinstance(vision_model, str) and vision_model.strip():
+        return vision_model.strip()
+    return model_name
+
+
+def chat_contains_image(messages):
+    return any(
+        isinstance(message.get("content"), list)
+        and any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for part in message["content"]
+        )
+        for message in messages
+    )
+
+
+def chat_request_timeout(messages):
+    response_timeout = (
+        CHAT_IMAGE_RESPONSE_TIMEOUT_SECONDS
+        if chat_contains_image(messages)
+        else CHAT_RESPONSE_TIMEOUT_SECONDS
+    )
+    return CHAT_CONNECT_TIMEOUT_SECONDS, response_timeout
+
+
+def trim_chat_history(messages):
+    recent_messages = [
+        message
+        for message in messages
+        if isinstance(message, dict)
+    ][-MAX_CHAT_HISTORY_MESSAGES:]
+    if not recent_messages:
+        return []
+
+    latest_message = recent_messages[-1]
+    previous_messages = []
+    previous_chars = 0
+    for message in reversed(recent_messages[:-1]):
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        if previous_chars + len(content) > MAX_CHAT_HISTORY_CHARS:
+            break
+        previous_messages.append(message)
+        previous_chars += len(content)
+
+    previous_messages.reverse()
+    while previous_messages and previous_messages[0].get("role") != "user":
+        previous_messages.pop(0)
+
+    return [
+        dict(message) for message in previous_messages
+    ] + [dict(latest_message)]
+
+
 class AgentStore:
     def __init__(self, database_path):
         self.database_path = Path(database_path)
@@ -60,8 +141,9 @@ class AgentStore:
         self._initialize()
 
     def _connect(self):
-        connection = sqlite3.connect(self.database_path, timeout=10)
+        connection = sqlite3.connect(self.database_path, timeout=30)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode=WAL;")
         return connection
 
     @contextmanager
@@ -198,8 +280,11 @@ class AgentStore:
         content = content.strip()
         if not content:
             raise ValueError("O documento não contém texto para indexar.")
-        if len(content) > 500_000:
-            raise ValueError("O documento excede o limite de 500.000 caracteres.")
+        if len(content) > MAX_EXTRACTED_TEXT_CHARS:
+            raise ValueError(
+                "O documento excede o limite de leitura do AlisMind; "
+                f"use até {MAX_EXTRACTED_TEXT_CHARS:,} caracteres de texto."
+            )
         document_id = str(uuid.uuid4())
         with self._connection() as connection:
             connection.execute(
@@ -598,7 +683,7 @@ def format_chat_export(title, messages, file_format="md"):
         content = message.get("content")
         if role not in {"user", "assistant"} or not isinstance(content, str):
             continue
-        label = "Você" if role == "user" else "AliceMind"
+        label = "Você" if role == "user" else "AlisMind"
         prefix = f"## {label}" if file_format == "md" else f"{label}:"
         sections.append(f"{prefix}\n\n{content.strip()}")
     return "\n\n".join(sections).rstrip() + "\n"
@@ -607,8 +692,13 @@ def format_chat_export(title, messages, file_format="md"):
 def compare_text_documents(original, revised):
     if not isinstance(original, str) or not isinstance(revised, str):
         raise ValueError("Os dois documentos precisam conter texto.")
-    if len(original) > 500_000 or len(revised) > 500_000:
-        raise ValueError("Cada documento pode ter no máximo 500.000 caracteres.")
+    if (
+        len(original) > MAX_COMPARISON_CHARS
+        or len(revised) > MAX_COMPARISON_CHARS
+    ):
+        raise ValueError(
+            f"Cada documento pode ter no máximo {MAX_COMPARISON_CHARS:,} caracteres."
+        )
     original_lines = original.splitlines()
     revised_lines = revised.splitlines()
     matcher = difflib.SequenceMatcher(a=original_lines, b=revised_lines)
@@ -724,6 +814,11 @@ def extract_uploaded_text(uploaded_file):
             text = "\n".join(page.extract_text() or "" for page in reader.pages)
         except (OSError, PdfReadError, ValueError) as error:
             raise ValueError(f"Não foi possível extrair texto do PDF: {error}") from error
+        if not text.strip():
+            raise ValueError(
+                "O PDF não contém texto selecionável e pode ser digitalizado como "
+                "imagem. Aplique OCR ou cole o conteúdo do currículo no campo de texto."
+            )
         return text
 
     if suffix in {".docx", ".xlsx", ".pptx"}:
