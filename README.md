@@ -112,8 +112,10 @@ texto e imagens. É possível informar outro ID de modelo Gemini na barra latera
 - Uma chave de API do Google AI Studio (`GEMINI_API_KEY` ou `GOOGLE_API_KEY`).
 - Chave Tavily (opcional), para usar a pesquisa web com fontes.
 
-As dependências de desenvolvimento, execução e empacotamento estão em
-[`requirements-build.txt`](requirements-build.txt).
+O Streamlit Community Cloud instala as dependências de execução listadas em
+[`requirements.txt`](requirements.txt). Para desenvolvimento e para criar o
+executável Windows, use [`requirements-build.txt`](requirements-build.txt), que
+inclui as dependências de execução e o PyInstaller.
 
 ## Instalação e execução a partir do código
 
@@ -273,7 +275,8 @@ alicemind/
 ├── resume_pdf.py            # Geração de currículo em PDF
 ├── omni_launcher.py         # Launcher Windows e servidor local
 ├── omni.spec                # Configuração do PyInstaller
-├── requirements-build.txt   # Dependências de execução e build
+├── requirements.txt         # Dependências de execução (inclui reportlab)
+├── requirements-build.txt   # Dependências de execução e PyInstaller
 ├── tests/                   # Testes automatizados
 └── EXECUTAVEL.md            # Instruções detalhadas do executável
 ```
