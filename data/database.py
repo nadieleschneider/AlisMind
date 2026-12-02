@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,16 @@ def session_file_path(session_id):
     if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id):
         raise ValueError("Identificador de conversa inválido.")
     return MEMORY_DIR / f"{session_id}.json"
+
+
+def _normalize_chat_search_text(text):
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(
+        character
+        for character in normalized
+        if not unicodedata.combining(character)
+    )
+    return re.sub(r"\s+", " ", normalized).strip()
 
 
 def salvar_json_atomic(caminho, dados):
@@ -84,6 +95,138 @@ def carregar_sessoes():
         reverse=True,
     )
     return sessoes
+
+
+def carregar_contexto_chats_anteriores(prompt, session_id, max_chars=6000):
+    normalized_prompt = _normalize_chat_search_text(prompt)
+    history_references = (
+        "conversa anterior",
+        "conversas anteriores",
+        "chat anterior",
+        "chats anteriores",
+        "conversa passada",
+        "conversas passadas",
+        "conversa antiga",
+        "conversas antigas",
+        "historico de conversa",
+        "historico de chat",
+        "historico anterior",
+        "olhe o historico",
+        "veja o historico",
+        "consulte o historico",
+    )
+    if not any(reference in normalized_prompt for reference in history_references):
+        return ""
+    if max_chars < 1:
+        raise ValueError("O limite do contexto de chats anteriores precisa ser positivo.")
+
+    ignored_terms = {
+        "conversa",
+        "conversas",
+        "chat",
+        "chats",
+        "anterior",
+        "anteriores",
+        "passada",
+        "passadas",
+        "passado",
+        "passados",
+        "antiga",
+        "antigas",
+        "historico",
+        "olhe",
+        "olhar",
+        "veja",
+        "ver",
+        "consulte",
+        "pode",
+        "poderia",
+        "consegue",
+        "sobre",
+        "para",
+        "por",
+        "favor",
+        "voce",
+        "meu",
+        "minha",
+        "meus",
+        "minhas",
+        "falar",
+        "falamos",
+        "falando",
+        "assunto",
+    }
+    terms = {
+        term
+        for term in re.findall(r"\w+", normalized_prompt)
+        if len(term) > 3 and term not in ignored_terms
+    }
+    sessions = []
+    for path in MEMORY_DIR.glob("*.json"):
+        if path.name.startswith("vaga_"):
+            continue
+        try:
+            if path.stat().st_size > 10_000_000:
+                continue
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        stored_session_id = payload.get("id", path.stem)
+        if stored_session_id == session_id or path.stem == session_id:
+            continue
+        title = payload.get("titulo", "Conversa")
+        messages = payload.get("mensagens", [])
+        if not isinstance(title, str) or not isinstance(messages, list):
+            continue
+        valid_messages = [
+            message
+            for message in messages
+            if isinstance(message, dict)
+            and message.get("role") in {"user", "assistant"}
+            and isinstance(message.get("content"), str)
+        ]
+        searchable_text = _normalize_chat_search_text(
+            title
+            + "\n"
+            + "\n".join(message["content"] for message in valid_messages)
+        )
+        score = sum(searchable_text.count(term) for term in terms)
+        if terms and not score:
+            continue
+        created_at = payload.get("data", "")
+        sessions.append((
+            score,
+            created_at if isinstance(created_at, str) else "",
+            title,
+            valid_messages,
+        ))
+
+    sessions.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    sections = []
+    remaining_chars = max_chars
+    for _, created_at, title, messages in sessions[:2]:
+        header = f"Conversa local anterior — {title} ({created_at}):\n"
+        if len(header) >= remaining_chars:
+            break
+        section = [header]
+        remaining_chars -= len(header)
+        for message in messages[-6:]:
+            content = message["content"].strip()
+            if len(content) > 1600:
+                content = content[:800] + "\n[... trecho omitido ...]\n" + content[-800:]
+            entry = f"{message['role']}: {content}\n"
+            if len(entry) > remaining_chars:
+                entry = entry[:remaining_chars]
+            section.append(entry)
+            remaining_chars -= len(entry)
+            if remaining_chars <= 0:
+                break
+        sections.append("".join(section))
+        if remaining_chars <= 0:
+            break
+    return "\n".join(sections)
 
 
 def carregar_mensagens(session_id):

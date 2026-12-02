@@ -31,12 +31,16 @@ transmitidos ao Google AI Studio.
 
 - Conversa diretamente com a API Gemini (Google AI Studio).
 - Histórico local pesquisável por título e conteúdo.
+- Quando a pessoa pede explicitamente para consultar conversas anteriores,
+  trechos relevantes de até duas conversas locais são recuperados para responder.
 - Conversas fixáveis e exclusão protegida por confirmação.
 - Exportação da conversa atual em Markdown ou texto.
 - Atalhos de prompt integrados e favoritos personalizados.
 - Opção para incluir ou não contexto da memória local nas solicitações do chat.
 - Para reduzir tempo de resposta, o chat mantém até 12 mensagens recentes,
-  limita o histórico anterior a 12.000 caracteres e envia diretamente até
+  limita o histórico anterior a 12.000 caracteres e ignora mensagens anteriores
+  individuais acima de 4.000 caracteres, sem deixar uma mensagem longa apagar
+  mensagens mais recentes menores. Envia diretamente até
   30.000 caracteres de texto extraído de anexos. Anexos maiores são analisados
   em partes, até 300.000 caracteres no total, com várias solicitações ao modelo.
   O timeout padrão é de 45 segundos (60 segundos para imagens).
@@ -206,12 +210,15 @@ dependem da política desse serviço.
 - O perfil, memórias, documentos indexados, tarefas, fontes, favoritos,
   checkpoints de fluxos autônomos e log de eventos ficam em um banco SQLite.
 - O histórico de cada conversa é armazenado em arquivos JSON.
+- Trechos de conversas anteriores só são recuperados quando solicitados
+  explicitamente; nesse caso, são incluídos no pedido enviado ao Gemini.
 - Os dados locais **não são criptografados**. Não salve senhas ou informações
   altamente sensíveis.
 - Quando **Usar memória local no chat** está ativado, trechos relevantes do
   perfil, das memórias e dos documentos locais podem ser incluídos na solicitação
-  enviada à API Gemini. Desative a opção se não quiser incluir esse
-  contexto.
+  enviada à API Gemini. Dados de perfil e materiais sobre carreira/currículo só
+  entram quando o assunto atual é relacionado; não são usados como contexto
+  padrão em conversas gerais. Desative a opção se não quiser incluir contexto local.
 - Documentos indexados não são enviados automaticamente só por serem indexados;
   podem ser enviados como contexto quando forem recuperados para uma conversa
   com memória habilitada.

@@ -13,6 +13,7 @@ from pypdf import PdfWriter
 
 from agent_core import (
     AgentStore,
+    CHAT_SYSTEM_PROMPT,
     MAX_COMPARISON_CHARS,
     MAX_EXTRACTED_TEXT_CHARS,
     build_chat_content,
@@ -20,6 +21,7 @@ from agent_core import (
     compare_text_documents,
     extract_uploaded_text,
     format_chat_export,
+    is_career_related_context,
     parse_plan,
     select_chat_model,
     search_web_tavily,
@@ -368,6 +370,96 @@ class UploadedTextTests(unittest.TestCase):
         self.assertEqual(len(trimmed), 12)
         self.assertEqual(trimmed[-1]["content"], "mensagem 19")
 
+    def test_chat_history_keeps_earlier_topic_after_a_long_assistant_response(self):
+        messages = [
+            {"role": "user", "content": "Estamos revisando a cláusula de inércia."},
+            {"role": "assistant", "content": "Resposta detalhada. " * 900},
+            {"role": "user", "content": "Falta acrescentar algo?"},
+        ]
+
+        trimmed = trim_chat_history(messages)
+
+        self.assertEqual(trimmed[0]["role"], "user")
+        self.assertIn("cláusula de inércia", trimmed[0]["content"])
+        self.assertEqual(trimmed[-1]["content"], "Falta acrescentar algo?")
+        self.assertLessEqual(
+            sum(len(message["content"]) for message in trimmed[:-1]),
+            12_000,
+        )
+
+    def test_chat_system_prompt_requires_continuity_and_contextual_questions(self):
+        self.assertIn("Mantenha continuidade estrita", CHAT_SYSTEM_PROMPT)
+        self.assertIn("use o histórico fornecido", CHAT_SYSTEM_PROMPT)
+        self.assertIn("ancore a pergunta no tema ativo", CHAT_SYSTEM_PROMPT)
+        self.assertIn(
+            "Nunca sugira currículo, vaga ou entrevista como tema padrão",
+            CHAT_SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            "nunca devem mudar ou dominar uma conversa geral",
+            CHAT_SYSTEM_PROMPT,
+        )
+        self.assertIn("Não afirme ter acesso a outras conversas", CHAT_SYSTEM_PROMPT)
+
+    def test_career_context_detection_does_not_match_unrelated_uses_of_job_terms(self):
+        self.assertFalse(is_career_related_context("Preciso de uma vaga na garagem."))
+        self.assertFalse(is_career_related_context("Faça uma entrevista com a artista."))
+        self.assertTrue(is_career_related_context("Quero uma vaga de emprego."))
+        self.assertTrue(is_career_related_context("Revise meu currículo para ATS."))
+
+    @patch("services.omni_service.get_api_key", return_value="test-key")
+    @patch("services.omni_service._HTTP_SESSION.post")
+    def test_provider_size_retry_keeps_subject_and_previous_exchange_in_payload(
+        self,
+        post,
+        api_key,
+    ):
+        size_error_response = Mock()
+        size_error_response.status_code = 400
+        size_error_response.json.return_value = {
+            "error": {"message": "input token count exceeds the limit"},
+        }
+        size_error_response.raise_for_status.side_effect = requests.HTTPError(
+            response=size_error_response,
+        )
+        success_response = Mock()
+        success_response.raise_for_status.return_value = None
+        success_response.json.return_value = {
+            "candidates": [{
+                "content": {"parts": [{"text": "Ainda podemos revisar a cláusula."}]},
+            }],
+        }
+        post.side_effect = [size_error_response, success_response]
+        messages = [
+            {"role": "system", "content": "Continue o assunto."},
+            {"role": "user", "content": "Tema antigo"},
+            {"role": "assistant", "content": "Resposta antiga"},
+            {"role": "user", "content": "Estamos discutindo o contrato."},
+            {"role": "assistant", "content": "A cláusula de 50% está coberta."},
+            {"role": "user", "content": "Falta algo?"},
+        ]
+
+        result = call_omni(messages)
+
+        self.assertIn("cláusula", result)
+        self.assertEqual(post.call_count, 2)
+        retry_payload = post.call_args.kwargs["json"]
+        retry_contents = retry_payload["contents"]
+        self.assertEqual(
+            [message["role"] for message in retry_contents],
+            ["user", "model", "user"],
+        )
+        retry_text = [
+            part["text"]
+            for message in retry_contents
+            for part in message["parts"]
+            if "text" in part
+        ]
+        self.assertIn("Estamos discutindo o contrato.", retry_text)
+        self.assertIn("A cláusula de 50% está coberta.", retry_text)
+        self.assertIn("Falta algo?", retry_text)
+        self.assertNotIn("Tema antigo", retry_text)
+
     def test_selects_vision_model_only_for_messages_with_images(self):
         self.assertEqual(select_chat_model("auto", " vision-model ", True), "vision-model")
         self.assertEqual(select_chat_model("auto", "vision-model", False), "auto")
@@ -403,16 +495,35 @@ class AgentStoreTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_profile_memories_and_document_context_persist(self):
-        self.store.save_profile("Respostas objetivas")
+        self.store.save_profile("Experiência profissional com Python.")
         self.store.add_memory("Prefere exemplos práticos")
         self.store.add_document("notas.txt", "Projeto de análise usando Python e SQL.")
 
-        context = self.store.build_context("Python", max_chars=5000)
+        context = self.store.build_context("Currículo para vaga Python", max_chars=5000)
 
-        self.assertIn("Respostas objetivas", context)
+        self.assertIn("Experiência profissional com Python", context)
         self.assertIn("Prefere exemplos práticos", context)
         self.assertIn("notas.txt", context)
         self.assertEqual(len(self.store.search_documents("Python")), 1)
+
+    def test_career_profile_memories_and_documents_are_omitted_from_general_topics(self):
+        self.store.save_profile("Currículo com experiência em análise de vagas ATS.")
+        self.store.add_memory("Está buscando uma vaga de analista.")
+        self.store.add_memory("Prefere respostas com exemplos práticos.")
+        self.store.add_document(
+            "curriculo.txt",
+            "Projeto de análise de contrato; currículo preparado para ATS.",
+        )
+
+        context = self.store.build_context(
+            "Explique a análise do projeto e do contrato.",
+            max_chars=5000,
+        )
+
+        self.assertNotIn("Currículo com experiência", context)
+        self.assertNotIn("vaga de analista", context)
+        self.assertNotIn("curriculo.txt", context)
+        self.assertIn("exemplos práticos", context)
 
     def test_task_status_is_validated_and_persisted(self):
         self.store.add_tasks(["Pesquisar requisitos", "Criar protótipo"])

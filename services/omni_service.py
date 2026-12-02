@@ -254,7 +254,9 @@ def _trim_omni_messages(messages):
     if len(conversation) <= 1:
         return None
 
-    keep_count = max(1, (len(conversation) + 3) // 4)
+    keep_count = max(3, (len(conversation) + 1) // 2)
+    if keep_count >= len(conversation):
+        return None
     recent_messages = conversation[-keep_count:]
     while len(recent_messages) > 1 and recent_messages[0].get("role") != "user":
         recent_messages.pop(0)

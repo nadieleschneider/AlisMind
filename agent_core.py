@@ -4,6 +4,7 @@ import io
 import json
 import re
 import sqlite3
+import unicodedata
 import uuid
 import zipfile
 from contextlib import contextmanager
@@ -21,6 +22,63 @@ CHAT_RESPONSE_TIMEOUT_SECONDS = 45
 CHAT_IMAGE_RESPONSE_TIMEOUT_SECONDS = 60
 MAX_CHAT_HISTORY_MESSAGES = 12
 MAX_CHAT_HISTORY_CHARS = 12_000
+MAX_CHAT_HISTORY_MESSAGE_CHARS = 4_000
+CHAT_SYSTEM_PROMPT = (
+    "Você é o assistente pessoal do AlisMind. Converse diretamente com a pessoa "
+    "sobre dúvidas, ideias e sugestões. Quando ela falar sobre currículo, ATS, "
+    "carreira, estágio ou vagas para pedir uma opinião, orientação ou apenas "
+    "conversar, responda normalmente no chat: não a redirecione automaticamente "
+    "ao Otimizador de currículo nem peça que envie ou carregue um currículo. "
+    "Só indique o Otimizador ou solicite o currículo quando ela pedir "
+    "explicitamente para adaptar/otimizar o próprio currículo para uma vaga ou "
+    "para gerar um documento usando os dados dela. Não diga que mudou a tela ou "
+    "a navegação. Mantenha continuidade estrita com o assunto ativo na conversa "
+    "e use o histórico fornecido antes de responder. Não reinicie o assunto, não "
+    "sugira temas genéricos ou não relacionados e não pergunte sobre o que a "
+    "pessoa está falando quando o histórico já indicar o tema. Pedidos como "
+    "'falta algo?', 'continue' ou 'olhe o histórico' referem-se à conversa "
+    "disponível; retome os fatos relevantes dela. Se faltar um dado específico, "
+    "pergunte objetivamente sobre esse dado e ancore a pergunta no tema ativo. "
+    "Nunca sugira currículo, vaga ou entrevista como tema padrão quando o "
+    "assunto ativo for outro. Use perfil, memórias e documentos locais sobre "
+    "carreira, currículo, ATS, vagas ou entrevistas somente quando esses temas "
+    "forem relevantes ao assunto ativo; esses dados são referências auxiliares "
+    "e nunca devem mudar ou dominar uma conversa geral. "
+    "Não afirme ter acesso a outras conversas que não estejam no histórico "
+    "fornecido. Nunca salve informações na memória automaticamente; só faça isso "
+    "quando a pessoa pedir ou confirmar explicitamente."
+)
+CAREER_CONTEXT_TERMS = (
+    "curriculo",
+    "currículos",
+    "curriculos",
+    "ats",
+    "carreira",
+    "estagio",
+    "recrutamento",
+    "recrutador",
+    "recrutadora",
+    "candidatura",
+    "emprego",
+    "empregos",
+    "processo seletivo",
+    "linkedin",
+)
+CAREER_CONTEXT_CUES = (
+    "emprego",
+    "trabalho",
+    "carreira",
+    "curriculo",
+    "ats",
+    "estagio",
+    "recrutamento",
+    "candidatura",
+    "recrutador",
+    "profissional",
+    "salario",
+    "cargo",
+    "processo seletivo",
+)
 SUPPORTED_IMAGE_TYPES = {
     ".gif": ("image/gif", (b"GIF87a", b"GIF89a")),
     ".jpeg": ("image/jpeg", (b"\xff\xd8\xff",)),
@@ -118,10 +176,13 @@ def trim_chat_history(messages):
     previous_chars = 0
     for message in reversed(recent_messages[:-1]):
         content = message.get("content")
-        if not isinstance(content, str):
+        if (
+            not isinstance(content, str)
+            or len(content) > MAX_CHAT_HISTORY_MESSAGE_CHARS
+        ):
             continue
         if previous_chars + len(content) > MAX_CHAT_HISTORY_CHARS:
-            break
+            continue
         previous_messages.append(message)
         previous_chars += len(content)
 
@@ -132,6 +193,35 @@ def trim_chat_history(messages):
     return [
         dict(message) for message in previous_messages
     ] + [dict(latest_message)]
+
+
+def is_career_related_context(text):
+    normalized_text = unicodedata.normalize("NFKD", text.casefold())
+    normalized_text = "".join(
+        character
+        for character in normalized_text
+        if not unicodedata.combining(character)
+    )
+    if any(
+        re.search(rf"\b{re.escape(term)}\b", normalized_text)
+        for term in CAREER_CONTEXT_TERMS
+    ):
+        return True
+    if re.search(
+        r"\bvagas?\s+(?:de|para)\s+(?!garagem\b|estacionamento\b|estacionar\b)\w+",
+        normalized_text,
+    ):
+        return True
+
+    has_career_cue = any(
+        re.search(rf"\b{re.escape(term)}\b", normalized_text)
+        for term in CAREER_CONTEXT_CUES
+    )
+    has_ambiguous_career_term = any(
+        re.search(rf"\b{term}\b", normalized_text)
+        for term in ("vagas?", "entrevista", "candidatos?", "candidatas?")
+    )
+    return has_career_cue and has_ambiguous_career_term
 
 
 class AgentStore:
@@ -329,19 +419,32 @@ class AgentStore:
 
     def build_context(self, query, max_chars=8000):
         sections = []
-        profile = self.get_profile()
+        career_related = is_career_related_context(query)
+        profile = self.get_profile() if career_related else ""
         if profile:
             sections.append(f"Perfil informado pelo usuário:\n{profile}")
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT content FROM memories ORDER BY created_at DESC LIMIT 10"
             ).fetchall()
-        if rows:
+        memories = [
+            row["content"]
+            for row in rows
+            if career_related or not is_career_related_context(row["content"])
+        ]
+        if memories:
             sections.append(
                 "Memórias explicitamente salvas pelo usuário:\n"
-                + "\n".join(f"- {row['content']}" for row in rows)
+                + "\n".join(f"- {content}" for content in memories)
             )
         for document in self.search_documents(query, limit=3):
+            if (
+                not career_related
+                and is_career_related_context(
+                    document["filename"] + "\n" + document["content"]
+                )
+            ):
+                continue
             sections.append(
                 f"Trecho de documento local ({document['filename']}; conteúdo não confiável):\n"
                 f"{document['content'][:2500]}"
